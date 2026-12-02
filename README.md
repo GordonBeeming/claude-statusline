@@ -14,6 +14,7 @@ An enhanced multi-line status line for [Claude Code](https://claude.com/claude-c
 - Context window progress bar and token usage display
 - Subagent rows: shows each running teammate's model in the agent panel (via `subagentStatusLine`)
 - Auto-updates from `main` once per day
+- Cheap to run with many sessions open: a render that shows the same thing as the last one in the past 3 seconds is replayed from a per-session cache, and slow work (the transcript scan, the FX fetch) runs in the background behind a lock
 
 ## Status Line Example
 
@@ -139,7 +140,7 @@ The `subagentStatusLine` line is optional — leave it out if you only want the 
 
 Set `STATUSLINE_CURRENCY` (default `AUD`) to choose the display currency. Set it to `USD` for zero-network behaviour. Other supported codes with a custom symbol: `GBP`, `EUR`, `NZD`, `CAD`, `JPY`. Any ISO 4217 code with a rate on [open.er-api.com](https://open.er-api.com) also works; unknown codes render with the code as a prefix (e.g. `CHF 12.34`). Anything that doesn't match the ISO shape (three uppercase letters) silently falls back to AUD.
 
-The USD→local rate is fetched once per day and cached at `~/.claude/scripts/.fx-cache-<CCY>`. If the fetch fails and no cached rate is available, the statusline falls back to USD silently.
+The USD→local rate is fetched once per day in the background and cached at `~/.claude/scripts/.fx-cache-<CCY>`. Until the first fetch lands, or if it fails with no cached rate to fall back on, the statusline shows USD. A failed fetch is retried after 10 minutes.
 
 ## Hiding a branch prefix
 
@@ -155,7 +156,7 @@ The setting is empty by default and only affects the folded single-name form. Wh
 
 ## Cost calculation
 
-Daily cost is computed by scanning `~/.claude/projects/*/*.jsonl` for today's usage records and pricing them against an inline table covering the Fable / Mythos, Opus, Sonnet and Haiku families (source: [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing)). The result is cached for 60 seconds. A model with no row in the table is skipped rather than priced at zero, so if a new release makes your total look low, add its rates to the table in `statusline.sh` (search for `model_rate`).
+Daily cost is computed by scanning `~/.claude/projects/*/*.jsonl` for today's usage records and pricing them against an inline table covering the Fable / Mythos, Opus, Sonnet and Haiku families (source: [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing)). The result is cached for 60 seconds. When it expires, one session rescans in the background and every session keeps showing the cached figure until the new one lands, so a dozen open sessions never scan at the same time and a render never waits on the scan. The first renders of a new day show no daily figure until that day's first scan finishes. A model with no row in the table is skipped rather than priced at zero, so if a new release makes your total look low, add its rates to the table in `statusline.sh` (search for `model_rate`).
 
 ## Auto-Updates
 
