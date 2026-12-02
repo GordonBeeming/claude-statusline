@@ -223,7 +223,16 @@ fx_lock_dir="${fx_cache_file}.lock"
 fx_lock_max_age=600
 
 refresh_fx_rate() {
-  local token=$1 fetched tmp="${fx_cache_file}.tmp.$$"
+  local token=$1 fetched tmp="${fx_cache_file}.tmp.$$" f_rate="" f_ts="" job_now
+  # Another session may have written a fresh rate between this render reading
+  # the cache and taking the lock; don't fetch again if so.
+  job_now=$(date +%s)
+  { read -r f_rate && read -r f_ts; } < "$fx_cache_file" 2>/dev/null || true
+  if [[ "$f_rate" =~ ^[0-9]+(\.[0-9]+)?$ && "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ ]] \
+      && (( job_now >= f_ts && job_now - f_ts < 86400 )); then
+    release_lock "$fx_lock_dir" "$token"
+    return 0
+  fi
   fetched=$(curl -sSL --connect-timeout 2 --max-time 3 \
     "https://open.er-api.com/v6/latest/USD" 2>/dev/null \
     | jq -r --arg c "$currency_code" '.rates[$c] // empty' 2>/dev/null) || fetched=""
@@ -306,6 +315,11 @@ refresh_daily_cost() {
   if [[ "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ && "$f_day" == "$today_local" ]] \
       && (( job_now >= f_ts && job_now - f_ts < 60 )); then
     return 0
+  fi
+  # The freshest known total for today, for the failure fallback below.
+  if [[ "$f_total" =~ ^[0-9]+(\.[0-9]+)?$ && "$f_day" == "$today_local" ]]; then
+    daily_cost_usd="$f_total"
+    have_today_total=true
   fi
   # Local-day window expressed as UTC epoch bounds. BSD `date -j -f` (macOS)
   # and GNU `date -d` use incompatible syntax for parsing a date string —
@@ -456,6 +470,13 @@ refresh_daily_cost() {
     # 60s instead of every session rescanning straight away.
     new_total="$daily_cost_usd"
     recompute_ok=true
+  elif [[ "$recompute_ok" != "true" ]] && lock_owned "$daily_lock_dir" "$token"; then
+    # No total for today to fall back on, so there is no cache to restart the
+    # TTL with. Hold the lock instead, backdated so it goes stale (and the
+    # next session retries) in 60s rather than every render rescanning.
+    printf '%s %s\n' "$(( job_now - daily_lock_max_age + 60 ))" "$token" \
+      > "${daily_lock_dir}/since" 2>/dev/null || true
+    keep_daily_lock=true
   fi
   # A job that lost its lock (it stalled past max_age and another session
   # took over) holds an older figure than the new owner will publish.
@@ -476,7 +497,9 @@ refresh_daily_cost() {
 
 if [[ "$need_recompute" == "true" ]] && acquire_lock "$daily_lock_dir" "$daily_lock_max_age"; then
   daily_job_token=$lock_token
-  ( trap 'release_lock "$daily_lock_dir" "$daily_job_token"' EXIT; refresh_daily_cost "$daily_job_token" ) </dev/null &>/dev/null &
+  keep_daily_lock=false
+  ( trap '[[ "$keep_daily_lock" == "true" ]] || release_lock "$daily_lock_dir" "$daily_job_token"' EXIT
+    refresh_daily_cost "$daily_job_token" ) </dev/null &>/dev/null &
   disown 2>/dev/null || true
 fi
 
