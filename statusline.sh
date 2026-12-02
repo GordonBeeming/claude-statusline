@@ -18,14 +18,53 @@ GREEN='\033[32m'
 DIM='\033[2m'
 RESET='\033[0m'
 
+# Every Claude Code session re-renders on each update, and with a dozen or more
+# sessions open the renders overlap. So the hot path avoids forking wherever
+# bash can do the work itself: helpers return through REPLY instead of `$(…)`,
+# files are read with `read` instead of `sed`/`cat`, and anything slow (the
+# transcript scan, the FX fetch) runs in a locked background job so a render
+# never waits on it. macOS still ships bash 3.2, so none of the bash 4+
+# shortcuts ($EPOCHSECONDS, ${x,,}, printf '%(…)T') are available.
+
+# One `date` call per render supplies both the epoch and the local day.
+now_and_day=$(date '+%s %Y-%m-%d')
+now=${now_and_day%% *}
+today_local=${now_and_day#* }
+
+# --- Background-job lock ---
+# mkdir is atomic, so the session that creates the directory owns the job and
+# every other session skips it. The start time lives inside so a lock left by a
+# killed job can be taken over once it is older than max_age. Two sessions can
+# both take over the same dead lock in a narrow race; the cost is one extra run
+# of the job, which is acceptable for something that happens after a crash.
+acquire_lock() {
+  local dir=$1 max_age=$2 held_since=""
+  [[ -d "$INSTALL_DIR" ]] || mkdir -p "$INSTALL_DIR" 2>/dev/null || return 1
+  if mkdir "$dir" 2>/dev/null; then
+    printf '%s\n' "$now" > "${dir}/since" 2>/dev/null || true
+    return 0
+  fi
+  { read -r held_since < "${dir}/since"; } 2>/dev/null || held_since=""
+  if [[ ! "$held_since" =~ ^[0-9]+$ ]]; then
+    # The holder may be between its mkdir and writing `since`. Only the
+    # directory's own age can tell that apart from a holder that died there.
+    [[ -n "$(find "$dir" -maxdepth 0 -mmin +$(( max_age / 60 + 1 )) 2>/dev/null)" ]] || return 1
+  elif (( now - held_since <= max_age )); then
+    return 1
+  fi
+  rm -rf "$dir" 2>/dev/null || return 1
+  mkdir "$dir" 2>/dev/null || return 1
+  printf '%s\n' "$now" > "${dir}/since" 2>/dev/null || true
+  return 0
+}
+
 # --- Auto-update (once per day) ---
 auto_update() {
-  local now
-  now=$(date +%s)
   local last_update=0
   if [[ -f "$UPDATE_MARKER" ]]; then
-    last_update=$(cat "$UPDATE_MARKER" 2>/dev/null || echo 0)
+    { read -r last_update < "$UPDATE_MARKER"; } 2>/dev/null || last_update=0
   fi
+  [[ "$last_update" =~ ^[0-9]+$ ]] || last_update=0
   local age=$(( now - last_update ))
   if (( age >= 86400 )); then
     (
@@ -53,10 +92,13 @@ auto_update() {
 auto_update
 
 # --- Read stdin (session JSON) ---
-stdin_data=$(cat)
+# `read -d ''` slurps stdin without forking a `cat`; it returns non-zero at
+# EOF, which is the normal case here.
+IFS= read -r -d '' stdin_data || true
 
 #--- Extract all fields from JSON in one jq call ---
-eval "$(echo "$stdin_data" | jq -r '
+eval "$(jq -r '
+  @sh "session_id=\(.session_id // "")",
   @sh "cwd=\(.workspace.current_dir // .cwd // "")",
   @sh "model_name=\(.model.display_name // "")",
   @sh "model_id=\(.model.id // "")",
@@ -70,18 +112,54 @@ eval "$(echo "$stdin_data" | jq -r '
   @sh "five_hour_resets=\(.rate_limits.five_hour.resets_at // "")",
   @sh "effort_level=\(.effort.level // "")",
   @sh "thinking_enabled=\(.thinking.enabled // false)"
-' 2>/dev/null || echo 'cwd=""; model_name=""; model_id=""; session_cost_usd=0; duration_ms=0; ctx_pct=0; ctx_size=0; total_input=0; total_output=0; five_hour_pct=""; five_hour_resets=""; effort_level=""; thinking_enabled=false')"
+' <<< "$stdin_data" 2>/dev/null || echo 'session_id=""; cwd=""; model_name="";model_id=""; session_cost_usd=0; duration_ms=0; ctx_pct=0; ctx_size=0; total_input=0; total_output=0; five_hour_pct=""; five_hour_resets=""; effort_level=""; thinking_enabled=false')"
 
 
 # --- Currency, FX rate, and daily cost (self-contained — no external CLI) ---
 # Currency picked via STATUSLINE_CURRENCY (default AUD). USD short-circuits the
 # network entirely so $-only users incur zero overhead.
 currency_code="${STATUSLINE_CURRENCY:-AUD}"
-currency_code=$(printf '%s' "$currency_code" | tr '[:lower:]' '[:upper:]')
+case "$currency_code" in
+  *[[:lower:]]*) currency_code=$(printf '%s' "$currency_code" | tr '[:lower:]' '[:upper:]') ;;
+esac
 # Validate — the code interpolates into a cache file path, so anything off the
 # ISO 4217 shape (3 uppercase letters) gets rejected to keep a value like
 # `../foo` from escaping the cache dir.
 [[ "$currency_code" =~ ^[A-Z]{3}$ ]] || currency_code="AUD"
+
+# --- Per-session render cache ---
+# Claude Code re-runs this on every update even when nothing shown has changed.
+# For a few seconds, a render whose displayed inputs match the last one reuses
+# its output, so a burst of updates costs one jq and one date call each. The
+# key leaves out the session duration while the rate-limit bar is showing,
+# because the duration ticks constantly and isn't displayed then. Git state and
+# the daily total can lag by up to the TTL, which is the trade.
+render_cache_ttl=3
+render_cache_file=""
+render_key=""
+if [[ "$session_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  render_cache_dir="${INSTALL_DIR}/.render-cache"
+  render_cache_file="${render_cache_dir}/${session_id}"
+  key_duration="$duration_ms"
+  [[ -n "$five_hour_pct" && "$five_hour_pct" != "null" ]] && key_duration=""
+  printf -v render_key '%s\037' "$cwd" "$model_name" "$model_id" "$session_cost_usd" \
+    "$key_duration" "$ctx_pct" "$ctx_size" "$total_input" "$total_output" \
+    "$five_hour_pct" "$five_hour_resets" "$effort_level" "$thinking_enabled" \
+    "$currency_code" "${COLUMNS:-}" "${STATUSLINE_IGNORE_PREFIXES:-}"
+  # The key is stored on one line of the cache file.
+  render_key=${render_key//$'\n'/ }
+  if [[ -f "$render_cache_file" ]]; then
+    c_epoch="" c_key="" c_out=""
+    {
+      IFS= read -r c_epoch && IFS= read -r c_key && { IFS= read -r -d '' c_out || true; }
+    } < "$render_cache_file" 2>/dev/null || true
+    if [[ "$c_epoch" =~ ^[0-9]+$ && "$c_key" == "$render_key" && -n "$c_out" ]] \
+        && (( now >= c_epoch && now - c_epoch < render_cache_ttl )); then
+      echo -e "$c_out"
+      exit 0
+    fi
+  fi
+fi
 
 case "$currency_code" in
   USD) currency_symbol='$'   ;;
@@ -97,68 +175,88 @@ esac
 currency_rate=1
 
 # FX cache: ${INSTALL_DIR}/.fx-cache-<CCY> — first line is the rate, second
-# line is the unix epoch when it was fetched. Refreshed at most every 24h; on
-# fetch failure we keep using the stale value rather than spam the source.
+# line is the unix epoch when it was fetched. Refreshed at most every 24h, in
+# the background by whichever session wins the lock. A failed fetch leaves the
+# lock in place, so the next attempt waits out the lock's 10 minutes instead of
+# every session retrying on every render while the network is down.
 fx_cache_file="${INSTALL_DIR}/.fx-cache-${currency_code}"
+fx_lock_dir="${fx_cache_file}.lock"
+fx_lock_max_age=600
+
+refresh_fx_rate() {
+  local fetched tmp="${fx_cache_file}.tmp.$$"
+  fetched=$(curl -sSL --connect-timeout 2 --max-time 3 \
+    "https://open.er-api.com/v6/latest/USD" 2>/dev/null \
+    | jq -r --arg c "$currency_code" '.rates[$c] // empty' 2>/dev/null) || fetched=""
+  if [[ "$fetched" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+      && printf '%s\n%s\n' "$fetched" "$now" > "$tmp" 2>/dev/null \
+      && mv -f "$tmp" "$fx_cache_file" 2>/dev/null; then
+    rm -rf "$fx_lock_dir" 2>/dev/null || true
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+}
+
 if [[ "$currency_code" != "USD" ]]; then
-  fx_now=$(date +%s)
   fx_rate=""
   fx_ts=0
   if [[ -f "$fx_cache_file" ]]; then
-    fx_rate=$(sed -n '1p' "$fx_cache_file" 2>/dev/null || echo "")
-    fx_ts=$(sed -n '2p' "$fx_cache_file" 2>/dev/null || echo 0)
+    { read -r fx_rate && read -r fx_ts; } < "$fx_cache_file" 2>/dev/null || true
   fi
   # A corrupted/partial cache must not crash the render under `set -e`. The
   # rate is validated against a decimal-number shape; the timestamp against
   # an integer shape. Anything else is treated as cache-miss.
   [[ "$fx_rate" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fx_rate=""
   [[ "$fx_ts" =~ ^[0-9]+$ ]] || fx_ts=0
-  fx_age=$(( fx_now - fx_ts ))
-  if [[ -z "$fx_rate" || "$fx_age" -ge 86400 ]]; then
-    fetched=$(curl -sSL --connect-timeout 2 --max-time 3 \
-      "https://open.er-api.com/v6/latest/USD" 2>/dev/null \
-      | jq -r --arg c "$currency_code" '.rates[$c] // empty' 2>/dev/null || true)
-    if [[ -n "$fetched" && "$fetched" != "null" ]]; then
-      mkdir -p "$INSTALL_DIR" 2>/dev/null || true
-      printf '%s\n%s\n' "$fetched" "$fx_now" > "$fx_cache_file" 2>/dev/null || true
-      fx_rate="$fetched"
-    fi
+  fx_age=$(( now - fx_ts ))
+  if [[ -z "$fx_rate" || "$fx_age" -ge 86400 || "$fx_age" -lt 0 ]] \
+      && acquire_lock "$fx_lock_dir" "$fx_lock_max_age"; then
+    ( refresh_fx_rate ) </dev/null &>/dev/null &
+    disown 2>/dev/null || true
   fi
-  if [[ -n "$fx_rate" && "$fx_rate" != "null" ]]; then
+  if [[ -n "$fx_rate" ]]; then
     currency_rate="$fx_rate"
   else
-    # No rate available (no cache + no network) — degrade to USD silently.
+    # No rate cached yet (first run, or the fetch hasn't landed) — show USD
+    # until the background refresh writes one.
     currency_symbol='$'
   fi
 fi
 
 # Daily cost: today's USD spend across every project, derived from
-# ~/.claude/projects/*/*.jsonl. Cached for 60s so the statusline isn't
-# repeatedly scanning the transcript tree at typing speed. Cache busts on
-# local date rollover.
+# ~/.claude/projects/*/*.jsonl. A render only ever reads the cached figure.
+# Once it is 60s old, the session that wins the lock rescans in the background
+# and the rest keep showing the cached value, so all sessions together run at
+# most one scan at a time (each one parses every transcript touched today,
+# which is easily 100+ MB). Cache busts on local date rollover: the first
+# renders of a new day show no daily figure until the scan lands.
 daily_cost_usd=0
+have_today_total=false
 daily_cache_file="${INSTALL_DIR}/.daily-cost-cache"
-today_local=$(date '+%Y-%m-%d')
+daily_lock_dir="${daily_cache_file}.lock"
+# Longer than a scan takes on a heavily loaded machine, so a live scan is never
+# mistaken for a dead one.
+daily_lock_max_age=300
 need_recompute=true
 if [[ -f "$daily_cache_file" ]]; then
-  c_total=$(sed -n '1p' "$daily_cache_file" 2>/dev/null || echo "")
-  c_ts=$(sed -n '2p' "$daily_cache_file" 2>/dev/null || echo 0)
-  c_day=$(sed -n '3p' "$daily_cache_file" 2>/dev/null || echo "")
+  c_total="" c_ts=0 c_day=""
+  { read -r c_total && read -r c_ts && read -r c_day; } < "$daily_cache_file" 2>/dev/null || true
   # Treat any corrupt/non-numeric cache line as a miss — the script runs
   # under `set -e` so an arithmetic error here would abort the whole render.
   [[ "$c_ts" =~ ^[0-9]+$ ]] || c_ts=0
   [[ "$c_total" =~ ^[0-9]+(\.[0-9]+)?$ ]] || c_total=""
-  # Carry today's last known total forward as a fallback so a transient
-  # recompute failure (jq parse error, date parse failure) doesn't blank
-  # out the daily display — the next successful recompute will refresh it.
+  # Carry today's last known total forward so a scan in flight, or one that
+  # failed, doesn't blank out the daily display.
   if [[ -n "$c_total" && "$c_day" == "$today_local" ]]; then
     daily_cost_usd="$c_total"
-    if (( $(date +%s) - c_ts < 60 )); then
+    have_today_total=true
+    if (( now >= c_ts && now - c_ts < 60 )); then
       need_recompute=false
     fi
   fi
 fi
-if [[ "$need_recompute" == "true" ]]; then
+
+refresh_daily_cost() {
+  local tmp="${daily_cache_file}.tmp.$$" new_total=0
   # Local-day window expressed as UTC epoch bounds. BSD `date -j -f` (macOS)
   # and GNU `date -d` use incompatible syntax for parsing a date string —
   # try both so the script keeps working if anyone runs it on Linux. If
@@ -186,16 +284,17 @@ if [[ "$need_recompute" == "true" ]]; then
     if (( ${#jsonl_files[@]} > 0 )); then
       # Pricing table — USD per 1M tokens. Source:
       # https://platform.claude.com/docs/en/about-claude/pricing
-      # Fable / Mythos ($10/$50) are the top tier, above Opus. Mythos (Project
-      # Glasswing limited availability) shares Fable's rate at every point
-      # version, so each branch covers both. Their ids have no `opus`
-      # substring, so ordering vs. the opus branches doesn't matter for
-      # correctness — they sit first so the priciest tier is easy to spot.
-      # The .1 models break the usual 0.1x cache-read multiplier: their cache
-      # hits are 0.025x base input ($0.25), so they need their own branch
-      # ahead of the generic `fable|mythos` fallback. Cache reads dominate a
-      # Claude Code day, so folding them into the $1.00 row over-reports a
-      # heavy Fable 5.1 day by more than 2x.
+      # Fable / Mythos are the top tier, above Opus. Mythos (Project Glasswing
+      # limited availability) shares Fable's rate at every point version, so
+      # each branch covers both. Their ids have no `opus` substring, so
+      # ordering vs. the opus branches doesn't matter for correctness — they
+      # sit first so the priciest tier is easy to spot. Fable 5.2 drops to
+      # $8/$40 and has fast mode ($16/$80). The .1 and .2 models break the
+      # usual 0.1x cache-read multiplier: their cache hits are 0.025x base
+      # input, so each needs its own branch ahead of the generic
+      # `fable|mythos` fallback ($10/$50, $1.00 cache hits). Cache reads
+      # dominate a Claude Code day, so folding them into that row over-reports
+      # a heavy Fable 5.1 or 5.2 day several times over.
       # Opus 5.5 and Sonnet 5.5 have their own rows ahead of the broader
       # `opus-[5-9]` / `sonnet-5` patterns: Opus 5.5 drops to $4/$20, and both
       # bill cache hits at 0.05x base input rather than 0.1x. Haiku 5.5 is the
@@ -205,8 +304,9 @@ if [[ "$need_recompute" == "true" ]]; then
       # That tier is per model call, and a response that ran server-side tools
       # sums several calls into its top-level usage, so each entry in
       # `usage.iterations` is priced on its own when the record has them.
-      # Fast mode (`usage.speed == "fast"`) on Opus 5.5 / 5 / 4.8 doubles the
-      # base rate, and the cache multipliers stack on the doubled input price.
+      # Fast mode (`usage.speed == "fast"`) on Fable/Mythos 5.2 and Opus
+      # 5.5 / 5 / 4.8 doubles the base rate, and the cache multipliers stack on
+      # the doubled input price.
       # Opus 4.5+ is priced 1/3 of older Opus (4.1, 3) — Anthropic dropped the
       # rate for the newer models. The newer branch must be matched *before* the
       # generic `opus` fallback so it wins for `claude-opus-4-7-…` etc. Sonnet 5+
@@ -242,7 +342,10 @@ if [[ "$need_recompute" == "true" ]]; then
                  + ($u.cache_creation.ephemeral_1h_input_tokens // 0)));
         def model_rate($m; $u; $fast):
           ($m | ascii_downcase) as $lm
-          | if   ($lm | test("fable-5-1|mythos-5-1"))      then {i:10,   o:50,   cw5:12.50,  cw1h:20,    cr:0.25}
+          | if   ($lm | test("fable-5-2|mythos-5-2"))      then (if $fast
+                                                                 then {i:16, o:80, cw5:20,    cw1h:32, cr:0.40}
+                                                                 else {i:8,  o:40, cw5:10,    cw1h:16, cr:0.20} end)
+            elif ($lm | test("fable-5-1|mythos-5-1"))      then {i:10,   o:50,   cw5:12.50,  cw1h:20,    cr:0.25}
             elif ($lm | test("fable|mythos"))              then {i:10,   o:50,   cw5:12.50,  cw1h:20,    cr:1.00}
             elif ($lm | test("opus-5-5"))                  then (if $fast
                                                                  then {i:8,  o:40, cw5:10,    cw1h:16, cr:0.40}
@@ -288,25 +391,47 @@ if [[ "$need_recompute" == "true" ]]; then
         | add / 1000000
       ' "${jsonl_files[@]}" 2>/dev/null) || jq_exit=$?
       if [[ "$jq_exit" -eq 0 ]]; then
-        daily_cost_usd=$(printf '%s\n' "$jq_raw" | awk 'BEGIN{s=0} {s+=$1} END{printf "%.4f", s+0}')
+        new_total=$(printf '%s\n' "$jq_raw" | awk 'BEGIN{s=0} {s+=$1} END{printf "%.4f", s+0}')
         recompute_ok=true
       fi
     else
       # No transcript files to scan — legitimate zero, safe to cache.
-      daily_cost_usd=0
+      new_total=0
       recompute_ok=true
     fi
   fi
-  if [[ "$recompute_ok" == "true" ]]; then
-    mkdir -p "$INSTALL_DIR" 2>/dev/null || true
-    printf '%s\n%s\n%s\n' "$daily_cost_usd" "$(date +%s)" "$today_local" \
-      > "$daily_cache_file" 2>/dev/null || true
+  if [[ "$recompute_ok" != "true" && -n "$daily_cost_usd" && "$have_today_total" == "true" ]]; then
+    # A failed scan (usually a half-written .jsonl line) keeps today's last
+    # good total and restarts the TTL, so the next attempt waits the usual
+    # 60s instead of every session rescanning straight away.
+    new_total="$daily_cost_usd"
+    recompute_ok=true
   fi
+  if [[ "$recompute_ok" == "true" ]]; then
+    # Written beside the cache and renamed over it, so a render never reads
+    # a half-written file. The timestamp is taken after the scan so the TTL
+    # runs from when the figure was produced.
+    if printf '%s\n%s\n%s\n' "$new_total" "$(date +%s)" "$today_local" > "$tmp" 2>/dev/null; then
+      mv -f "$tmp" "$daily_cache_file" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  # Sessions that ended leave their render cache behind; a day is far past
+  # any TTL, so this sweep only ever removes dead entries.
+  find "${INSTALL_DIR}/.render-cache" -type f -mmin +1440 -delete 2>/dev/null || true
+}
+
+if [[ "$need_recompute" == "true" ]] && acquire_lock "$daily_lock_dir" "$daily_lock_max_age"; then
+  ( trap 'rm -rf "$daily_lock_dir"' EXIT; refresh_daily_cost ) </dev/null &>/dev/null &
+  disown 2>/dev/null || true
 fi
 
 # --- Helper: format cost with color ---
 # Session vs daily spending have very different distributions — sessions are
 # usually small with a long tail; daily totals are the aggregate.
+# Like every helper below it returns through REPLY, which keeps each call in
+# this shell instead of forking a subshell for `$(…)`. Colour codes stay as
+# backslash escapes; the final `echo -e` turns them into the real thing.
 format_cost() {
   local cost=$1
   local kind=${2:-session}  # session | daily
@@ -316,14 +441,14 @@ format_cost() {
     *)      yellow_at=75;  red_at=150 ;;
   esac
   local formatted
-  formatted=$(printf '%s%.2f' "$currency_symbol" "$cost")
+  printf -v formatted '%s%.2f' "$currency_symbol" "$cost"
   local cost_int=${cost%.*}
   if (( cost_int >= red_at )); then
-    printf '%b%s%b' "$RED" "$formatted" "$RESET"
+    REPLY="${RED}${formatted}${RESET}"
   elif (( cost_int >= yellow_at )); then
-    printf '%b%s%b' "$YELLOW" "$formatted" "$RESET"
+    REPLY="${YELLOW}${formatted}${RESET}"
   else
-    printf '%s' "$formatted"
+    REPLY="$formatted"
   fi
 }
 
@@ -345,7 +470,7 @@ make_bar() {
   printf -v empty_bar "%${empty}s" ""
   empty_bar=${empty_bar// /░}
   bar="${filled_bar}${empty_bar}"
-  printf '%b%s%b' "$bar_color" "$bar" "$RESET"
+  REPLY="${bar_color}${bar}${RESET}"
 }
 
 # --- Helper: reduce a branch or worktree name to its comparable core ---
@@ -357,9 +482,19 @@ make_bar() {
 # the `worktree-` marker makes those spellings compare equal without any
 # configuration, which is what keeps line 2 from printing the same name twice.
 normalize_name() {
-  printf '%s' "$1" \
-    | tr '[:upper:]' '[:lower:]' \
-    | sed -E 's|^worktree-||; s|[/+]|-|g; s|-+|-|g; s|^-||; s|-$||'
+  local s=$1
+  # bash 3.2 has no ${s,,}, so lowercasing costs a `tr`; most names are already
+  # lowercase and skip it.
+  case "$s" in
+    *[[:upper:]]*) s=$(printf '%s' "$s" | tr '[:upper:]' '[:lower:]') ;;
+  esac
+  s=${s#worktree-}
+  s=${s//\//-}
+  s=${s//+/-}
+  while [[ "$s" == *--* ]]; do s=${s//--/-}; done
+  s=${s#-}
+  s=${s%-}
+  REPLY=$s
 }
 
 # --- Helper: drop a configured prefix for display ---
@@ -371,9 +506,9 @@ normalize_name() {
 strip_ignored_prefix() {
   local name=$1
   local prefix stripped
+  REPLY=$name
   if (( ${#ignore_prefixes[@]} == 0 )); then
-    printf '%s' "$name"
-    return
+    return 0
   fi
   for prefix in "${ignore_prefixes[@]}"; do
     if [[ "$name" == $prefix* ]]; then
@@ -381,12 +516,11 @@ strip_ignored_prefix() {
       # A pattern that would eat the whole name leaves nothing to identify the
       # worktree by, so that entry is skipped rather than blanking the line.
       if [[ -n "$stripped" ]]; then
-        printf '%s' "$stripped"
-        return
+        REPLY=$stripped
+        return 0
       fi
     fi
   done
-  printf '%s' "$name"
 }
 
 # --- Helper: make a git path absolute ---
@@ -395,17 +529,31 @@ strip_ignored_prefix() {
 # repo `--git-common-dir` comes back as `../../.git`. Resolving that against the
 # wrong base, or leaving the `..` segments in, breaks the string compare below.
 absolute_git_path() {
-  local path=$1
-  [[ -z "$path" ]] && return
+  local path=$1 here=$PWD
+  REPLY=""
+  [[ -z "$path" ]] && return 0
   if [[ "$path" == /* ]]; then
-    printf '%s' "$path"
-    return
+    REPLY=$path
+    return 0
   fi
-  # cd + pwd -P canonicalizes without needing realpath, which macOS lacks. The
-  # `|| true` is load-bearing: a failed cd (a stale cwd, a path git spelled in a
-  # way we can't follow) would otherwise take the whole render down with it
-  # under `set -e`. Returning empty instead just leaves worktree detection off.
-  ( cd "${cwd:-.}/${path}" 2>/dev/null && pwd -P ) || true
+  # `cd -P` canonicalizes without needing realpath, which macOS lacks, and
+  # doing it in this shell (then stepping back) avoids a subshell. A failed cd
+  # (a stale cwd, a path git spelled in a way we can't follow) returns empty,
+  # which just leaves worktree detection off rather than failing the render
+  # under `set -e`.
+  if CDPATH='' cd -P "${cwd:-.}/${path}" 2>/dev/null; then
+    REPLY=$PWD
+    CDPATH='' cd "$here" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# --- Helper: basename without forking ---
+base_name() {
+  local p=${1%/}
+  REPLY=${p##*/}
+  [[ -n "$REPLY" ]] || REPLY=$1
+  return 0
 }
 
 # --- Get repo name and worktree ---
@@ -428,12 +576,13 @@ if [[ -z "$git_facts" && -z "$cwd" ]]; then
   git_facts=$(git rev-parse --show-toplevel --git-common-dir --git-dir 2>/dev/null || true)
 fi
 if [[ -n "$git_facts" ]]; then
-  toplevel=$(printf '%s\n' "$git_facts" | sed -n '1p')
-  git_common_dir=$(printf '%s\n' "$git_facts" | sed -n '2p')
-  git_dir=$(printf '%s\n' "$git_facts" | sed -n '3p')
+  {
+    IFS= read -r toplevel && IFS= read -r git_common_dir && IFS= read -r git_dir
+  } <<< "$git_facts" || true
 fi
 if [[ -n "$toplevel" ]]; then
-  repo_name=$(basename "$toplevel")
+  base_name "$toplevel"
+  repo_name=$REPLY
   in_git_repo=true
   # An ordinary checkout has a `.git` directory; a linked worktree and a
   # submodule each have a `.git` *file* pointing at the real git dir. Gating on
@@ -441,8 +590,10 @@ if [[ -n "$toplevel" ]]; then
   # relative `--git-common-dir` from making an ordinary repo look like a
   # worktree when the session starts in a subdirectory.
   if [[ -f "${toplevel}/.git" ]]; then
-    git_common_dir=$(absolute_git_path "$git_common_dir")
-    git_dir=$(absolute_git_path "$git_dir")
+    absolute_git_path "$git_common_dir"
+    git_common_dir=$REPLY
+    absolute_git_path "$git_dir"
+    git_dir=$REPLY
     # The two are equal in a submodule and differ in a linked worktree, whose
     # git dir sits under <common>/worktrees/<name>.
     if [[ -n "$git_common_dir" && -n "$git_dir" && "$git_common_dir" != "$git_dir" ]]; then
@@ -455,9 +606,13 @@ if [[ -n "$toplevel" ]]; then
       # names the containing folder rather than the repo, so the name comes from
       # the directory itself with the suffix dropped. A bare dir without the
       # `.git` suffix gives no reliable repo name, so keep the worktree name.
-      common_base=$(basename "$git_common_dir")
+      base_name "$git_common_dir"
+      common_base=$REPLY
       if [[ "$common_base" == ".git" ]]; then
-        main_name=$(basename "$(dirname "$git_common_dir")")
+        common_parent=${git_common_dir%/*}
+        [[ -n "$common_parent" ]] || common_parent="/"
+        base_name "$common_parent"
+        main_name=$REPLY
         [[ -n "$main_name" && "$main_name" != "." && "$main_name" != "/" ]] && repo_name="$main_name"
       elif [[ "$common_base" == *.git ]]; then
         main_name=${common_base%.git}
@@ -467,11 +622,15 @@ if [[ -n "$toplevel" ]]; then
   fi
 elif [[ -n "$cwd" ]]; then
   # Fallback: not in a git repo, show the current folder name (handles paths with spaces)
-  repo_name=$(basename "$cwd")
+  base_name "$cwd"
+  repo_name=$REPLY
 else
   # Fallback: cwd unset and not in a git repo, use the process working directory
   current_dir=$(pwd -P 2>/dev/null || pwd 2>/dev/null || true)
-  [[ -n "$current_dir" ]] && repo_name=$(basename "$current_dir")
+  if [[ -n "$current_dir" ]]; then
+    base_name "$current_dir"
+    repo_name=$REPLY
+  fi
 fi
 
 # --- Determine terminal width (for branch truncation) ---
@@ -513,8 +672,10 @@ if [[ "$in_worktree" == "true" && -n "$worktree_name" ]]; then
   # printing both would spend half the line saying the same thing twice. Compare
   # the normalized cores, which sees through the separator and `worktree-`
   # differences the various tools introduce.
-  branch_core=$(normalize_name "$current_branch")
-  worktree_core=$(normalize_name "$worktree_name")
+  normalize_name "$current_branch"
+  branch_core=$REPLY
+  normalize_name "$worktree_name"
+  worktree_core=$REPLY
   # Padding both sides with the separator forces the containment test onto
   # component boundaries. Without it a worktree folder called `fix` folds into a
   # branch called `prefix-logging`, because the characters happen to appear
@@ -528,7 +689,8 @@ if [[ "$in_worktree" == "true" && -n "$worktree_name" ]]; then
     # The 🌳 alone carries "this is a worktree". Show the branch: it is the name
     # that was chosen for the work, where the folder is whatever the tool that
     # created the worktree was able to spell.
-    worktree_part=$(strip_ignored_prefix "$current_branch")
+    strip_ignored_prefix "$current_branch"
+    worktree_part=$REPLY
   else
     # Unrelated names, or a detached HEAD (empty branch) where the worktree
     # name is the only handle on where this session is working. The branch keeps
@@ -580,10 +742,10 @@ fi
 effort_display=""
 if [[ -n "$effort_level" ]]; then
   case "$effort_level" in
-    low)       effort_display=$(printf '⚡ %b%s%b' "$DIM" "$effort_level" "$RESET") ;;
+    low)       effort_display="⚡ ${DIM}${effort_level}${RESET}" ;;
     medium)    effort_display="⚡ ${effort_level}" ;;
-    high)      effort_display=$(printf '⚡ %b%s%b' "$YELLOW" "$effort_level" "$RESET") ;;
-    xhigh|max) effort_display=$(printf '⚡ %b%s%b' "$RED" "$effort_level" "$RESET") ;;
+    high)      effort_display="⚡ ${YELLOW}${effort_level}${RESET}" ;;
+    xhigh|max) effort_display="⚡ ${RED}${effort_level}${RESET}" ;;
     *)         effort_display="⚡ ${effort_level}" ;;
   esac
 fi
@@ -594,28 +756,37 @@ if [[ "$thinking_enabled" == "true" ]]; then
   thinking_display="🤔"
 fi
 
-# --- Session cost (convert USD to local currency) ---
+# --- Session + daily cost (convert USD to local currency) ---
+# bash has no floating point, so the conversion needs awk; one call converts
+# both figures.
 session_cost_local=""
-if [[ "$session_cost_usd" != "0" && "$session_cost_usd" != "null" ]]; then
-  session_cost_val=$(echo "$session_cost_usd $currency_rate" | awk '{printf "%.2f", $1 * $2}')
-  session_cost_local="💸 $(format_cost "$session_cost_val") session"
-fi
-
-# --- Daily cost (convert USD to local currency) ---
 daily_cost_display=""
-if [[ -n "$daily_cost_usd" && "$daily_cost_usd" != "0" && "$daily_cost_usd" != "0.0000" && "$daily_cost_usd" != "null" ]]; then
-  daily_cost_val=$(echo "$daily_cost_usd $currency_rate" | awk '{printf "%.2f", $1 * $2}')
-  daily_cost_display="💰 $(format_cost "$daily_cost_val" daily) today"
+show_session_cost=false
+show_daily_cost=false
+[[ "$session_cost_usd" != "0" && "$session_cost_usd" != "null" ]] && show_session_cost=true
+[[ -n "$daily_cost_usd" && "$daily_cost_usd" != "0" && "$daily_cost_usd" != "0.0000" && "$daily_cost_usd" != "null" ]] && show_daily_cost=true
+if [[ "$show_session_cost" == "true" || "$show_daily_cost" == "true" ]]; then
+  session_cost_val="" daily_cost_val=""
+  read -r session_cost_val daily_cost_val <<< "$(awk -v s="$session_cost_usd" -v d="$daily_cost_usd" -v r="$currency_rate" \
+    'BEGIN { printf "%.2f %.2f", s * r, d * r }')" || true
+  if [[ "$show_session_cost" == "true" && -n "$session_cost_val" ]]; then
+    format_cost "$session_cost_val"
+    session_cost_local="💸 ${REPLY} session"
+  fi
+  if [[ "$show_daily_cost" == "true" && -n "$daily_cost_val" ]]; then
+    format_cost "$daily_cost_val" daily
+    daily_cost_display="💰 ${REPLY} today"
+  fi
 fi
 
 # --- Rate limit bar ---
 rate_display=""
 if [[ -n "$five_hour_pct" && "$five_hour_pct" != "null" ]]; then
   pct_int=${five_hour_pct%.*}
-  bar=$(make_bar "$pct_int" 10)
+  make_bar "$pct_int" 10
+  bar=$REPLY
   time_left=""
   if [[ -n "$five_hour_resets" && "$five_hour_resets" != "null" ]]; then
-    now=$(date +%s)
     remaining=$(( ${five_hour_resets%.*} - now ))
     if (( remaining > 0 )); then
       hours_left=$(( remaining / 3600 ))
@@ -640,7 +811,8 @@ if [[ "$ctx_size" != "0" && "$ctx_size" != "null" ]]; then
   ctx_int=${ctx_pct%.*}
   # Only show context bar if there's actual usage
   if (( ctx_int > 0 )); then
-    ctx_bar=$(make_bar "$ctx_int" 10)
+    make_bar "$ctx_int" 10
+    ctx_bar=$REPLY
     ctx_display="💭 ${ctx_bar} ${ctx_int}% ctx"
   fi
 fi
@@ -664,7 +836,7 @@ if [[ -n "$repo_name" ]]; then
     line1_parts+=("📂 ${repo_name}")
   else
     line1_parts+=("📁 ${repo_name}")
-    line1_parts+=("$(printf '%b🚫 no git%b' "$DIM" "$RESET")")
+    line1_parts+=("${DIM}🚫 no git${RESET}")
   fi
 fi
 [[ -n "$model_display" ]] && line1_parts+=("$model_display")
@@ -690,6 +862,7 @@ line4_parts=()
 join_parts() {
   local sep=" · "
   local result=""
+  local part
   for part in "$@"; do
     if [[ -n "$result" ]]; then
       result="${result}${sep}${part}"
@@ -697,24 +870,43 @@ join_parts() {
       result="$part"
     fi
   done
-  echo "$result"
+  REPLY=$result
 }
 
 output=""
 if (( ${#line1_parts[@]} > 0 )); then
-  output+=$(join_parts "${line1_parts[@]}")
+  join_parts "${line1_parts[@]}"
+  output+=$REPLY
 fi
 if (( ${#line2_parts[@]} > 0 )); then
   [[ -n "$output" ]] && output+=$'\n'
-  output+=$(join_parts "${line2_parts[@]}")
+  join_parts "${line2_parts[@]}"
+  output+=$REPLY
 fi
 if (( ${#line3_parts[@]} > 0 )); then
   [[ -n "$output" ]] && output+=$'\n'
-  output+=$(join_parts "${line3_parts[@]}")
+  join_parts "${line3_parts[@]}"
+  output+=$REPLY
 fi
 if (( ${#line4_parts[@]} > 0 )); then
   [[ -n "$output" ]] && output+=$'\n'
-  output+=$(join_parts "${line4_parts[@]}")
+  join_parts "${line4_parts[@]}"
+  output+=$REPLY
 fi
 
 echo -e "$output"
+
+# Save this render for the next few seconds of updates. Written beside the
+# cache and renamed over it, so an overlapping render of the same session
+# never reads half a file. Best effort: a failure only costs the next render
+# a full run.
+if [[ -n "$render_cache_file" && -n "$output" ]]; then
+  if [[ -d "$render_cache_dir" ]] || mkdir -p "$render_cache_dir" 2>/dev/null; then
+    render_tmp="${render_cache_file}.tmp.$$"
+    if printf '%s\n%s\n%s' "$now" "$render_key" "$output" > "$render_tmp" 2>/dev/null; then
+      mv -f "$render_tmp" "$render_cache_file" 2>/dev/null || rm -f "$render_tmp" 2>/dev/null || true
+    else
+      rm -f "$render_tmp" 2>/dev/null || true
+    fi
+  fi
+fi
