@@ -95,16 +95,38 @@ lock_owned() {
 # checked the lock can't have it released and re-acquired underneath it.
 # Releases run in the background job, so waiting briefly for the guard costs
 # no render anything; if it never frees up, the lock simply expires.
-release_lock() {
-  local dir=$1 token=$2 tries=0
-  until mkdir "${dir}.takeover" 2>/dev/null; do
+guard_enter() {
+  local tries=0
+  until mkdir "${1}.takeover" 2>/dev/null; do
     tries=$(( tries + 1 ))
-    (( tries >= 20 )) && return 0
+    (( tries >= 20 )) && return 1
     sleep 0.1 2>/dev/null || sleep 1
   done
-  lock_owned "$dir" "$token" && rm -rf "$dir" 2>/dev/null
-  rmdir "${dir}.takeover" 2>/dev/null || true
   return 0
+}
+
+guard_exit() {
+  rmdir "${1}.takeover" 2>/dev/null || true
+}
+
+release_lock() {
+  local dir=$1 token=$2
+  guard_enter "$dir" || return 0
+  lock_owned "$dir" "$token" && rm -rf "$dir" 2>/dev/null
+  guard_exit "$dir"
+  return 0
+}
+
+# Every write a job makes on the strength of owning the lock (publishing a
+# figure, backdating the lock) also runs under the guard, so a job that lost
+# the lock between its check and its write can't overwrite the new owner's
+# result or token.
+publish_if_owned() {
+  local dir=$1 token=$2 src=$3 dest=$4 ok=1
+  guard_enter "$dir" || return 1
+  if lock_owned "$dir" "$token" && mv -f "$src" "$dest" 2>/dev/null; then ok=0; fi
+  guard_exit "$dir"
+  return $ok
 }
 
 # --- Auto-update (once per day) ---
@@ -168,7 +190,9 @@ eval "$(jq -r '
 # Currency picked via STATUSLINE_CURRENCY (default AUD). USD short-circuits the
 # network entirely so $-only users incur zero overhead.
 currency_code="${STATUSLINE_CURRENCY:-AUD}"
-currency_code=${currency_code//[[:space:]]/}
+# Only trailing newlines are dropped (what `$(…)` used to strip); any other
+# whitespace still fails the ISO check below and falls back to AUD.
+while [[ "$currency_code" == *$'\n' ]]; do currency_code=${currency_code%$'\n'}; done
 case "$currency_code" in
   *[[:lower:]]*) currency_code=$(printf '%s' "$currency_code" | tr '[:lower:]' '[:upper:]') ;;
 esac
@@ -192,10 +216,14 @@ if [[ "$session_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
   render_cache_file="${render_cache_dir}/${session_id}"
   key_duration="$duration_ms"
   [[ -n "$five_hour_pct" && "$five_hour_pct" != "null" ]] && key_duration=""
-  printf -v render_key '%s\037' "$cwd" "$model_name" "$model_id" "$session_cost_usd" \
-    "$key_duration" "$ctx_pct" "$ctx_size" "$total_input" "$total_output" \
-    "$five_hour_pct" "$five_hour_resets" "$effort_level" "$thinking_enabled" \
-    "$currency_code" "${COLUMNS:-}" "${STATUSLINE_IGNORE_PREFIXES:-}" "$today_local"
+  # Each field is length-prefixed, so no value can contain a separator that
+  # makes two different sets of fields produce the same key.
+  for key_field in "$cwd" "$model_name" "$model_id" "$session_cost_usd" \
+      "$key_duration" "$ctx_pct" "$ctx_size" "$total_input" "$total_output" \
+      "$five_hour_pct" "$five_hour_resets" "$effort_level" "$thinking_enabled" \
+      "$currency_code" "${COLUMNS:-}" "${STATUSLINE_IGNORE_PREFIXES:-}" "$today_local"; do
+    render_key+="${#key_field}:${key_field};"
+  done
   # The key is stored on one line of the cache file, so newlines are escaped
   # (backslashes first, so `a\nb` and a real newline stay distinct).
   render_key=${render_key//\\/\\\\}
@@ -250,9 +278,8 @@ refresh_fx_rate() {
     "https://open.er-api.com/v6/latest/USD" 2>/dev/null \
     | jq -r --arg c "$currency_code" '.rates[$c] // empty' 2>/dev/null) || fetched=""
   if [[ "$fetched" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
-      && lock_owned "$fx_lock_dir" "$token" \
       && printf '%s\n%s\n' "$fetched" "$now" > "$tmp" 2>/dev/null \
-      && mv -f "$tmp" "$fx_cache_file" 2>/dev/null; then
+      && publish_if_owned "$fx_lock_dir" "$token" "$tmp" "$fx_cache_file"; then
     release_lock "$fx_lock_dir" "$token"
   fi
   rm -f "$tmp" 2>/dev/null || true
@@ -319,11 +346,15 @@ fi
 
 refresh_daily_cost() {
   local token=$1 tmp="${daily_cache_file}.tmp.$$" new_total=0
-  local f_total="" f_ts="" f_day="" job_now fail_now
+  local f_total="" f_ts="" f_day="" job_now fail_now job_now_and_day
   # This render decided the cache was stale before it took the lock. Another
   # session may have finished a scan in between, so check again with the time
   # as it is now and skip the work if the cache is already fresh.
-  job_now=$(date +%s)
+  # The job reads the day itself: a render that decided to scan just before
+  # midnight must not publish yesterday's total after it.
+  job_now_and_day=$(date '+%s %Y-%m-%d')
+  job_now=${job_now_and_day%% *}
+  today_local=${job_now_and_day#* }
   { read -r f_total && read -r f_ts && read -r f_day; } < "$daily_cache_file" 2>/dev/null || true
   if [[ "$f_total" =~ ^[0-9]+(\.[0-9]+)?$ && "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ \
         && "$f_day" == "$today_local" ]] \
@@ -484,27 +515,30 @@ refresh_daily_cost() {
     # 60s instead of every session rescanning straight away.
     new_total="$daily_cost_usd"
     recompute_ok=true
-  elif [[ "$recompute_ok" != "true" ]] && lock_owned "$daily_lock_dir" "$token"; then
+  elif [[ "$recompute_ok" != "true" ]] && guard_enter "$daily_lock_dir"; then
     # No total for today to fall back on, so there is no cache to restart the
     # TTL with. Hold the lock instead, backdated so it goes stale (and the
     # next session retries) in 60s rather than every render rescanning. The
     # 60s runs from now, not from when the scan started, which on a loaded
     # machine can be more than a minute ago.
-    fail_now=$(date +%s)
-    [[ "$fail_now" =~ ^[0-9]+$ ]] || fail_now=$job_now
-    printf '%s %s\n' "$(( fail_now - daily_lock_max_age + 60 ))" "$token" \
-      > "${daily_lock_dir}/since" 2>/dev/null || true
-    keep_daily_lock=true
+    if lock_owned "$daily_lock_dir" "$token"; then
+      fail_now=$(date +%s)
+      [[ "$fail_now" =~ ^[0-9]+$ ]] || fail_now=$job_now
+      printf '%s %s\n' "$(( fail_now - daily_lock_max_age + 60 ))" "$token" \
+        > "${daily_lock_dir}/since" 2>/dev/null || true
+      keep_daily_lock=true
+    fi
+    guard_exit "$daily_lock_dir"
   fi
   # A job that lost its lock (it stalled past max_age and another session
-  # took over) holds an older figure than the new owner will publish.
-  lock_owned "$daily_lock_dir" "$token" || recompute_ok=false
+  # took over) holds an older figure than the new owner will publish, so it
+  # only publishes while it still owns the lock.
   if [[ "$recompute_ok" == "true" ]]; then
     # Written beside the cache and renamed over it, so a render never reads
     # a half-written file. The timestamp is taken after the scan so the TTL
     # runs from when the figure was produced.
     if printf '%s\n%s\n%s\n' "$new_total" "$(date +%s)" "$today_local" > "$tmp" 2>/dev/null; then
-      mv -f "$tmp" "$daily_cache_file" 2>/dev/null || true
+      publish_if_owned "$daily_lock_dir" "$token" "$tmp" "$daily_cache_file" || true
     fi
   fi
   rm -f "$tmp" 2>/dev/null || true
