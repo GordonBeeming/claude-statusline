@@ -89,8 +89,21 @@ lock_owned() {
   [[ -n "$token" && "$held_token" == "$token" ]]
 }
 
+# Release goes through the same `.takeover` guard as a takeover, so the
+# ownership check and the removal happen together: a job whose lock expired
+# while it ran can't delete the replacement, and a takeover that has already
+# checked the lock can't have it released and re-acquired underneath it.
+# Releases run in the background job, so waiting briefly for the guard costs
+# no render anything; if it never frees up, the lock simply expires.
 release_lock() {
-  lock_owned "$1" "$2" && rm -rf "$1" 2>/dev/null
+  local dir=$1 token=$2 tries=0
+  until mkdir "${dir}.takeover" 2>/dev/null; do
+    tries=$(( tries + 1 ))
+    (( tries >= 20 )) && return 0
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  lock_owned "$dir" "$token" && rm -rf "$dir" 2>/dev/null
+  rmdir "${dir}.takeover" 2>/dev/null || true
   return 0
 }
 
@@ -306,13 +319,14 @@ fi
 
 refresh_daily_cost() {
   local token=$1 tmp="${daily_cache_file}.tmp.$$" new_total=0
-  local f_total="" f_ts="" f_day="" job_now
+  local f_total="" f_ts="" f_day="" job_now fail_now
   # This render decided the cache was stale before it took the lock. Another
   # session may have finished a scan in between, so check again with the time
   # as it is now and skip the work if the cache is already fresh.
   job_now=$(date +%s)
   { read -r f_total && read -r f_ts && read -r f_day; } < "$daily_cache_file" 2>/dev/null || true
-  if [[ "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ && "$f_day" == "$today_local" ]] \
+  if [[ "$f_total" =~ ^[0-9]+(\.[0-9]+)?$ && "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ \
+        && "$f_day" == "$today_local" ]] \
       && (( job_now >= f_ts && job_now - f_ts < 60 )); then
     return 0
   fi
@@ -473,8 +487,12 @@ refresh_daily_cost() {
   elif [[ "$recompute_ok" != "true" ]] && lock_owned "$daily_lock_dir" "$token"; then
     # No total for today to fall back on, so there is no cache to restart the
     # TTL with. Hold the lock instead, backdated so it goes stale (and the
-    # next session retries) in 60s rather than every render rescanning.
-    printf '%s %s\n' "$(( job_now - daily_lock_max_age + 60 ))" "$token" \
+    # next session retries) in 60s rather than every render rescanning. The
+    # 60s runs from now, not from when the scan started, which on a loaded
+    # machine can be more than a minute ago.
+    fail_now=$(date +%s)
+    [[ "$fail_now" =~ ^[0-9]+$ ]] || fail_now=$job_now
+    printf '%s %s\n' "$(( fail_now - daily_lock_max_age + 60 ))" "$token" \
       > "${daily_lock_dir}/since" 2>/dev/null || true
     keep_daily_lock=true
   fi
