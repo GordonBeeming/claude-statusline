@@ -33,18 +33,22 @@ today_local=${now_and_day#* }
 
 # --- Background-job lock ---
 # mkdir is atomic, so the session that creates the directory owns the job and
-# every other session skips it. The start time lives inside so a lock left by a
-# killed job can be taken over once it is older than max_age. Two sessions can
-# both take over the same dead lock in a narrow race; the cost is one extra run
-# of the job, which is acceptable for something that happens after a crash.
+# every other session skips it. The `since` file inside holds the start time
+# and an owner token. The time lets a lock left by a killed job (or one whose
+# job stalled through a long sleep) be taken over once it is older than
+# max_age; the token lets a job check, before it publishes or releases, that
+# nobody took the lock over in the meantime. Takeover goes through a second
+# mkdir so only one session can replace a given stale lock.
+lock_token=""
 acquire_lock() {
-  local dir=$1 max_age=$2 held_since=""
+  local dir=$1 max_age=$2 held_since="" held_token="" again_since="" again_token=""
+  lock_token="${now}.$$.${RANDOM}"
   [[ -d "$INSTALL_DIR" ]] || mkdir -p "$INSTALL_DIR" 2>/dev/null || return 1
   if mkdir "$dir" 2>/dev/null; then
-    printf '%s\n' "$now" > "${dir}/since" 2>/dev/null || true
+    printf '%s %s\n' "$now" "$lock_token" > "${dir}/since" 2>/dev/null || true
     return 0
   fi
-  { read -r held_since < "${dir}/since"; } 2>/dev/null || held_since=""
+  { read -r held_since held_token < "${dir}/since"; } 2>/dev/null || held_since=""
   if [[ ! "$held_since" =~ ^[0-9]+$ ]]; then
     # The holder may be between its mkdir and writing `since`. Only the
     # directory's own age can tell that apart from a holder that died there.
@@ -52,9 +56,41 @@ acquire_lock() {
   elif (( now - held_since <= max_age )); then
     return 1
   fi
-  rm -rf "$dir" 2>/dev/null || return 1
-  mkdir "$dir" 2>/dev/null || return 1
-  printf '%s\n' "$now" > "${dir}/since" 2>/dev/null || true
+  if ! mkdir "${dir}.takeover" 2>/dev/null; then
+    # Another session is replacing the lock right now. A takeover dir that
+    # outlived its few milliseconds belongs to a process that died mid-way;
+    # clear it so the next render can try again.
+    if [[ -n "$(find "${dir}.takeover" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
+      rmdir "${dir}.takeover" 2>/dev/null || true
+    fi
+    return 1
+  fi
+  # Only replace the lock if it is still the stale one read above; if another
+  # session already replaced it, that one is live.
+  { read -r again_since again_token < "${dir}/since"; } 2>/dev/null || again_since=""
+  if [[ "$again_since" != "$held_since" || "$again_token" != "$held_token" ]]; then
+    rmdir "${dir}.takeover" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "$dir" 2>/dev/null || true
+  if ! mkdir "$dir" 2>/dev/null; then
+    rmdir "${dir}.takeover" 2>/dev/null || true
+    return 1
+  fi
+  printf '%s %s\n' "$now" "$lock_token" > "${dir}/since" 2>/dev/null || true
+  rmdir "${dir}.takeover" 2>/dev/null || true
+  return 0
+}
+
+# True while the lock still carries this job's token.
+lock_owned() {
+  local dir=$1 token=$2 held_since="" held_token=""
+  { read -r held_since held_token < "${dir}/since"; } 2>/dev/null || return 1
+  [[ -n "$token" && "$held_token" == "$token" ]]
+}
+
+release_lock() {
+  lock_owned "$1" "$2" && rm -rf "$1" 2>/dev/null
   return 0
 }
 
@@ -98,7 +134,7 @@ IFS= read -r -d '' stdin_data || true
 
 #--- Extract all fields from JSON in one jq call ---
 eval "$(jq -r '
-  @sh "session_id=\(.session_id // "")",
+  @sh "session_id=\(.session_id | if type == "string" then . else "" end)",
   @sh "cwd=\(.workspace.current_dir // .cwd // "")",
   @sh "model_name=\(.model.display_name // "")",
   @sh "model_id=\(.model.id // "")",
@@ -119,6 +155,7 @@ eval "$(jq -r '
 # Currency picked via STATUSLINE_CURRENCY (default AUD). USD short-circuits the
 # network entirely so $-only users incur zero overhead.
 currency_code="${STATUSLINE_CURRENCY:-AUD}"
+currency_code=${currency_code//[[:space:]]/}
 case "$currency_code" in
   *[[:lower:]]*) currency_code=$(printf '%s' "$currency_code" | tr '[:lower:]' '[:upper:]') ;;
 esac
@@ -145,9 +182,11 @@ if [[ "$session_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
   printf -v render_key '%s\037' "$cwd" "$model_name" "$model_id" "$session_cost_usd" \
     "$key_duration" "$ctx_pct" "$ctx_size" "$total_input" "$total_output" \
     "$five_hour_pct" "$five_hour_resets" "$effort_level" "$thinking_enabled" \
-    "$currency_code" "${COLUMNS:-}" "${STATUSLINE_IGNORE_PREFIXES:-}"
-  # The key is stored on one line of the cache file.
-  render_key=${render_key//$'\n'/ }
+    "$currency_code" "${COLUMNS:-}" "${STATUSLINE_IGNORE_PREFIXES:-}" "$today_local"
+  # The key is stored on one line of the cache file, so newlines are escaped
+  # (backslashes first, so `a\nb` and a real newline stay distinct).
+  render_key=${render_key//\\/\\\\}
+  render_key=${render_key//$'\n'/\\n}
   if [[ -f "$render_cache_file" ]]; then
     c_epoch="" c_key="" c_out=""
     {
@@ -184,14 +223,15 @@ fx_lock_dir="${fx_cache_file}.lock"
 fx_lock_max_age=600
 
 refresh_fx_rate() {
-  local fetched tmp="${fx_cache_file}.tmp.$$"
+  local token=$1 fetched tmp="${fx_cache_file}.tmp.$$"
   fetched=$(curl -sSL --connect-timeout 2 --max-time 3 \
     "https://open.er-api.com/v6/latest/USD" 2>/dev/null \
     | jq -r --arg c "$currency_code" '.rates[$c] // empty' 2>/dev/null) || fetched=""
   if [[ "$fetched" =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+      && lock_owned "$fx_lock_dir" "$token" \
       && printf '%s\n%s\n' "$fetched" "$now" > "$tmp" 2>/dev/null \
       && mv -f "$tmp" "$fx_cache_file" 2>/dev/null; then
-    rm -rf "$fx_lock_dir" 2>/dev/null || true
+    release_lock "$fx_lock_dir" "$token"
   fi
   rm -f "$tmp" 2>/dev/null || true
 }
@@ -210,7 +250,7 @@ if [[ "$currency_code" != "USD" ]]; then
   fx_age=$(( now - fx_ts ))
   if [[ -z "$fx_rate" || "$fx_age" -ge 86400 || "$fx_age" -lt 0 ]] \
       && acquire_lock "$fx_lock_dir" "$fx_lock_max_age"; then
-    ( refresh_fx_rate ) </dev/null &>/dev/null &
+    ( refresh_fx_rate "$lock_token" ) </dev/null &>/dev/null &
     disown 2>/dev/null || true
   fi
   if [[ -n "$fx_rate" ]]; then
@@ -256,7 +296,17 @@ if [[ -f "$daily_cache_file" ]]; then
 fi
 
 refresh_daily_cost() {
-  local tmp="${daily_cache_file}.tmp.$$" new_total=0
+  local token=$1 tmp="${daily_cache_file}.tmp.$$" new_total=0
+  local f_total="" f_ts="" f_day="" job_now
+  # This render decided the cache was stale before it took the lock. Another
+  # session may have finished a scan in between, so check again with the time
+  # as it is now and skip the work if the cache is already fresh.
+  job_now=$(date +%s)
+  { read -r f_total && read -r f_ts && read -r f_day; } < "$daily_cache_file" 2>/dev/null || true
+  if [[ "$f_ts" =~ ^[0-9]+$ && "$job_now" =~ ^[0-9]+$ && "$f_day" == "$today_local" ]] \
+      && (( job_now >= f_ts && job_now - f_ts < 60 )); then
+    return 0
+  fi
   # Local-day window expressed as UTC epoch bounds. BSD `date -j -f` (macOS)
   # and GNU `date -d` use incompatible syntax for parsing a date string —
   # try both so the script keeps working if anyone runs it on Linux. If
@@ -407,6 +457,9 @@ refresh_daily_cost() {
     new_total="$daily_cost_usd"
     recompute_ok=true
   fi
+  # A job that lost its lock (it stalled past max_age and another session
+  # took over) holds an older figure than the new owner will publish.
+  lock_owned "$daily_lock_dir" "$token" || recompute_ok=false
   if [[ "$recompute_ok" == "true" ]]; then
     # Written beside the cache and renamed over it, so a render never reads
     # a half-written file. The timestamp is taken after the scan so the TTL
@@ -422,7 +475,8 @@ refresh_daily_cost() {
 }
 
 if [[ "$need_recompute" == "true" ]] && acquire_lock "$daily_lock_dir" "$daily_lock_max_age"; then
-  ( trap 'rm -rf "$daily_lock_dir"' EXIT; refresh_daily_cost ) </dev/null &>/dev/null &
+  daily_job_token=$lock_token
+  ( trap 'release_lock "$daily_lock_dir" "$daily_job_token"' EXIT; refresh_daily_cost "$daily_job_token" ) </dev/null &>/dev/null &
   disown 2>/dev/null || true
 fi
 
@@ -550,9 +604,10 @@ absolute_git_path() {
 
 # --- Helper: basename without forking ---
 base_name() {
-  local p=${1%/}
+  local p=$1
+  while [[ "$p" == */ && ${#p} -gt 1 ]]; do p=${p%/}; done
   REPLY=${p##*/}
-  [[ -n "$REPLY" ]] || REPLY=$1
+  [[ -n "$REPLY" ]] || REPLY=$p
   return 0
 }
 
